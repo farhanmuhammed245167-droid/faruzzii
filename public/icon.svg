@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="cfGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7C3AED" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#cfGrad)" />
+  <rect x="96" y="128" width="320" height="256" rx="28" fill="none" stroke="#FFFFFF" stroke-width="24" />
+  <line x1="164" y1="128" x2="164" y2="384" stroke="#FFFFFF" stroke-width="18" />
+  <line x1="348" y1="128" x2="348" y2="384" stroke="#FFFFFF" stroke-width="18" />
+  <polygon points="228,204 228,308 312,256" fill="#FFFFFF" />
+</svg>
