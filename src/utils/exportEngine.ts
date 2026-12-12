@@ -450,10 +450,17 @@ export async function exportProjectToMP4(
       }
     });
 
-    await ffmpeg.load({
-      coreURL: `${window.location.origin}/ffmpeg/ffmpeg-core.js`,
-      wasmURL: `${window.location.origin}/ffmpeg/ffmpeg-core.wasm`,
-    });
+    try {
+      await ffmpeg.load({
+        coreURL: `${window.location.origin}/ffmpeg/ffmpeg-core.js`,
+        wasmURL: `${window.location.origin}/ffmpeg/ffmpeg-core.wasm`,
+      });
+    } catch {
+      await ffmpeg.load({
+        coreURL: 'https://unpkg.com/@ffmpeg/core@0.12.10/dist/umd/ffmpeg-core.js',
+        wasmURL: 'https://unpkg.com/@ffmpeg/core@0.12.10/dist/umd/ffmpeg-core.wasm',
+      });
+    }
 
     for (let i = 0; i < totalFrames; i++) {
       if (signal?.aborted) throw new Error('Export cancelled.');

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -11,6 +11,7 @@ import {
   Music,
   Plus,
   Sparkles,
+  Square,
   Trash2,
   Upload,
   Volume2,
@@ -19,6 +20,8 @@ import {
 import { MediaAsset, TimelineClip } from '../types/editor';
 import { formatShortTime } from '../utils/presets';
 import {
+  convertRecordedBlobToWavFile,
+  generateClientCaptions,
   generateShortsCardAsset,
   generateSoundEffect,
   makeCaptionClip,
@@ -26,6 +29,8 @@ import {
   SHORTS_TEMPLATES,
   ShortsDurationTarget,
   ShortsTemplateDef,
+  speakScriptPreview,
+  stopSpeechPreview,
   VerticalPlatform,
 } from '../utils/shortsHelpers';
 
@@ -103,11 +108,26 @@ export const ShortsStudioPanel: React.FC<ShortsStudioPanelProps> = ({
   const [aiTopic, setAiTopic] = useState('');
   const [isGeneratingCaptions, setIsGeneratingCaptions] = useState(false);
 
-  // AI Voiceover state
+  // AI Voiceover & Mic Recorder state
   const [voiceScript, setVoiceScript] = useState('');
   const [voiceName, setVoiceName] = useState<'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr'>('Kore');
   const [voiceStyle, setVoiceStyle] = useState('Energetic, clear vertical narrator');
   const [isGeneratingVoice, setIsGeneratingVoice] = useState(false);
+  const [isSpeakingPreview, setIsSpeakingPreview] = useState(false);
+  const [isRecordingMic, setIsRecordingMic] = useState(false);
+  const [recordSeconds, setRecordSeconds] = useState(0);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const recordChunksRef = useRef<Blob[]>([]);
+  const recordTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      stopSpeechPreview();
+      if (recordTimerRef.current) window.clearInterval(recordTimerRef.current);
+      micStreamRef.current?.getTracks().forEach((t) => t.stop());
+    };
+  }, []);
 
   // Intro / Outro state
   const [introTitle, setIntroTitle] = useState(isReels ? 'POV: WATCH THIS' : 'WATCH THIS FIRST');
@@ -157,42 +177,146 @@ export const ShortsStudioPanel: React.FC<ShortsStudioPanelProps> = ({
     }
     setIsGeneratingCaptions(true);
     try {
-      const resp = await fetch('/api/shorts/captions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          topicOrScript: aiTopic.trim(),
-          language: captionLang,
-          targetDuration,
-        }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) {
-        throw new Error(data.error || 'Could not generate captions.');
+      let captionsList: Array<{ text: string; startTime: number; duration: number }> = [];
+      let narrationScript = '';
+
+      try {
+        const resp = await fetch('/api/shorts/captions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            topicOrScript: aiTopic.trim(),
+            language: captionLang,
+            targetDuration,
+          }),
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          if (Array.isArray(data.captions) && data.captions.length > 0) {
+            captionsList = data.captions;
+            narrationScript = data.narrationScript || '';
+          }
+        }
+      } catch {
+        // Static hosting or offline fallback handled below
       }
 
-      const generatedClips: TimelineClip[] = (data.captions || []).map(
-        (c: { text: string; startTime: number; duration: number }) =>
-          makeCaptionClip(
-            c.text,
-            Math.max(0, Number(c.startTime || 0)),
-            Math.max(1.2, Number(c.duration || 2.5))
-          )
+      if (captionsList.length === 0) {
+        const localResult = generateClientCaptions(aiTopic.trim(), captionLang, targetDuration);
+        captionsList = localResult.captions;
+        narrationScript = localResult.narrationScript;
+      }
+
+      const generatedClips: TimelineClip[] = captionsList.map((c) =>
+        makeCaptionClip(
+          c.text,
+          Math.max(0, Number(c.startTime || 0)),
+          Math.max(1.2, Number(c.duration || 2.5))
+        )
       );
 
       if (generatedClips.length > 0) {
         onAddCaptionClips(generatedClips);
-        if (data.narrationScript) {
-          setVoiceScript(data.narrationScript);
+        if (narrationScript) {
+          setVoiceScript(narrationScript);
         }
         onShowToast(`Added ${generatedClips.length} ${captionLang} captions`);
       } else {
         onShowToast('No captions generated. Try a more detailed prompt.');
       }
-    } catch (err) {
-      onShowToast(err instanceof Error ? err.message : 'Caption generation failed.');
     } finally {
       setIsGeneratingCaptions(false);
+    }
+  };
+
+  const handleToggleSpeakPreview = () => {
+    if (isSpeakingPreview) {
+      stopSpeechPreview();
+      setIsSpeakingPreview(false);
+      return;
+    }
+    if (!voiceScript.trim()) {
+      onShowToast('Enter a narration script first.');
+      return;
+    }
+    const ok = speakScriptPreview(voiceScript, voiceName, () => setIsSpeakingPreview(false));
+    if (ok) {
+      setIsSpeakingPreview(true);
+      onShowToast('Playing browser speech preview...');
+    } else {
+      onShowToast('Speech preview is not supported in this browser.');
+    }
+  };
+
+  const handleToggleMicRecording = async () => {
+    if (isRecordingMic) {
+      mediaRecorderRef.current?.stop();
+      if (recordTimerRef.current) {
+        window.clearInterval(recordTimerRef.current);
+        recordTimerRef.current = null;
+      }
+      setIsRecordingMic(false);
+      return;
+    }
+
+    if (!navigator.mediaDevices?.getUserMedia) {
+      onShowToast('Microphone recording is not supported on this browser.');
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true },
+      });
+      micStreamRef.current = stream;
+      recordChunksRef.current = [];
+      const recorder = new MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) {
+          recordChunksRef.current.push(e.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        micStreamRef.current = null;
+        const rawBlob = new Blob(recordChunksRef.current, {
+          type: recorder.mimeType || 'audio/webm',
+        });
+        if (rawBlob.size === 0) return;
+
+        setIsBusy(true);
+        try {
+          const wavFile = await convertRecordedBlobToWavFile(rawBlob);
+          const { processMediaFile } = await import('../utils/mediaLoader');
+          const processed = await processMediaFile(wavFile);
+          await onAddGeneratedAssetToTrack(
+            processed.asset,
+            processed.blob,
+            'audio',
+            currentTime,
+            processed.asset.duration
+          );
+          onShowToast('Added recorded voiceover to timeline!');
+        } catch {
+          onShowToast('Could not save recorded audio.');
+        } finally {
+          setIsBusy(false);
+          setRecordSeconds(0);
+        }
+      };
+
+      setRecordSeconds(0);
+      recorder.start();
+      setIsRecordingMic(true);
+      const startedAt = Date.now();
+      recordTimerRef.current = window.setInterval(() => {
+        setRecordSeconds((Date.now() - startedAt) / 1000);
+      }, 100);
+    } catch {
+      onShowToast('Microphone permission denied. Allow mic access to record voiceover.');
     }
   };
 
@@ -212,9 +336,13 @@ export const ShortsStudioPanel: React.FC<ShortsStudioPanelProps> = ({
           style: voiceStyle,
         }),
       });
+      const contentType = resp.headers.get('content-type') || '';
+      if (!resp.ok || !contentType.includes('application/json')) {
+        throw new Error('STATIC_FALLBACK');
+      }
       const data = await resp.json();
-      if (!resp.ok) {
-        throw new Error(data.error || 'AI voiceover failed.');
+      if (!data.audioBase64) {
+        throw new Error('STATIC_FALLBACK');
       }
 
       // Decode base64 WAV returned by Gemini 3.8 TTS
@@ -234,8 +362,15 @@ export const ShortsStudioPanel: React.FC<ShortsStudioPanelProps> = ({
         processed.asset.duration
       );
       onShowToast(`Added AI Voiceover (${voiceName})`);
-    } catch (err) {
-      onShowToast(err instanceof Error ? err.message : 'Failed to generate AI voiceover.');
+    } catch {
+      // Static hosting fallback: play browser speech preview & guide user to Mic Recorder
+      const spoke = speakScriptPreview(voiceScript, voiceName, () => setIsSpeakingPreview(false));
+      if (spoke) {
+        setIsSpeakingPreview(true);
+        onShowToast('Previewing voice via browser speech. Use Record Mic below to save narration to MP4!');
+      } else {
+        onShowToast('Use Record Mic Voiceover below to record narration directly into your MP4!');
+      }
     } finally {
       setIsGeneratingVoice(false);
     }
@@ -661,19 +796,61 @@ export const ShortsStudioPanel: React.FC<ShortsStudioPanelProps> = ({
           </>
         )}
 
-        {/* AI VOICEOVER & NARRATION */}
+        {/* AI VOICEOVER & MIC NARRATION */}
         {tab === 'voice' && (
           <>
-            <h2 className="text-sm font-semibold text-white">AI Voiceover &amp; Narration</h2>
+            <h2 className="text-sm font-semibold text-white">Voiceover &amp; Narration</h2>
+
+            {/* Direct Mic Voiceover Studio (Works 100% on Static Website, Phone & PC) */}
+            <div className="p-3 rounded-lg bg-[#141620] border border-violet-500/35 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-white flex items-center gap-1.5">
+                  <Mic className="w-3.5 h-3.5 text-rose-400" />
+                  <span>Record Your Voice (Malayalam / English)</span>
+                </span>
+                {isRecordingMic && (
+                  <span className="text-[11px] font-mono-tabular font-semibold text-rose-400">
+                    REC {recordSeconds.toFixed(1)}s
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                Record narration directly from your phone or PC mic—automatically added to your timeline and exported inside MP4.
+              </p>
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={handleToggleMicRecording}
+                className={`w-full py-2.5 rounded-lg text-xs font-semibold text-white flex items-center justify-center gap-2 cursor-pointer transition-colors disabled:opacity-50 ${
+                  isRecordingMic
+                    ? 'bg-rose-600 hover:bg-rose-500'
+                    : 'bg-[#1F2437] hover:bg-[#2A314A] border border-[#323A56]'
+                }`}
+              >
+                {isRecordingMic ? (
+                  <>
+                    <Square className="w-3.5 h-3.5 fill-current" />
+                    <span>Stop &amp; Add to Timeline</span>
+                  </>
+                ) : (
+                  <>
+                    <Mic className="w-3.5 h-3.5 text-rose-400" />
+                    <span>Record Mic Voiceover</span>
+                  </>
+                )}
+              </button>
+            </div>
 
             <div className="p-3 rounded-lg bg-[#141620] border border-[#242838] space-y-3">
               <div className="space-y-1">
-                <label className="text-[11px] text-slate-400">Narration Script (English or Malayalam)</label>
+                <label className="text-[11px] text-slate-400">
+                  Narration Script / Teleprompter (English or Malayalam)
+                </label>
                 <textarea
                   rows={4}
                   value={voiceScript}
                   onChange={(e) => setVoiceScript(e.target.value)}
-                  placeholder="Write what the AI narrator should speak for your Short..."
+                  placeholder="Write your narration script to preview speech or read while recording..."
                   className="w-full rounded bg-[#0C0D12] border border-[#262A3C] px-2.5 py-2 text-xs text-white resize-none"
                 />
               </div>
@@ -708,24 +885,35 @@ export const ShortsStudioPanel: React.FC<ShortsStudioPanelProps> = ({
                 </div>
               </div>
 
-              <button
-                type="button"
-                disabled={isGeneratingVoice}
-                onClick={handleGenerateVoiceover}
-                className="w-full py-2.5 rounded-lg bg-gradient-to-r from-violet-600 to-blue-600 hover:from-violet-500 hover:to-blue-500 text-xs font-semibold text-white flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
-              >
-                {isGeneratingVoice ? (
-                  <>
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    <span>Synthesizing Voiceover...</span>
-                  </>
-                ) : (
-                  <>
-                    <Volume2 className="w-3.5 h-3.5" />
-                    <span>Generate &amp; Add Voiceover</span>
-                  </>
-                )}
-              </button>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={handleToggleSpeakPreview}
+                  className="py-2 rounded-lg bg-[#1A1F2E] hover:bg-[#242A3E] border border-[#2C334D] text-xs font-medium text-slate-200 flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Volume2 className="w-3.5 h-3.5 text-blue-400" />
+                  <span>{isSpeakingPreview ? 'Stop Speech' : 'Speak Preview'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isGeneratingVoice}
+                  onClick={handleGenerateVoiceover}
+                  className="py-2 rounded-lg bg-gradient-to-r from-violet-600 to-blue-600 hover:from-violet-500 hover:to-blue-500 text-xs font-semibold text-white flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  {isGeneratingVoice ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Working...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>AI Voiceover</span>
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
           </>
         )}

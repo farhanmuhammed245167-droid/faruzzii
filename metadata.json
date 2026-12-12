@@ -1,5 +1,5 @@
 {
-  "name": "FrameCut Studio",
+  "name": cine flow
   "description": "Professional browser-based video editor with multi-track timeline, color grading, captions, YouTube Shorts 9:16 mode, and MP4 export.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]

@@ -376,3 +376,139 @@ export function makeCaptionClip(
     shadow: true,
   };
 }
+
+export function generateClientCaptions(
+  topicOrScript: string,
+  language: 'english' | 'malayalam' | 'bilingual',
+  targetDuration: number
+): { narrationScript: string; captions: Array<{ text: string; startTime: number; duration: number }> } {
+  const clean = topicOrScript.trim();
+  const safeDuration = Math.max(8, Math.min(180, targetDuration || 30));
+
+  // Split pasted multi-sentence or multi-line scripts into concise mobile caption chunks
+  const rawSegments = clean
+    .split(/[\n.!?।]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+
+  let lines: string[] = [];
+  if (rawSegments.length >= 2) {
+    lines = rawSegments.slice(0, 12);
+  } else {
+    const shortTopic = clean.length > 48 ? `${clean.slice(0, 45)}...` : clean;
+    if (language === 'malayalam') {
+      lines = [
+        `${shortTopic} — അറിയേണ്ട 3 കാര്യങ്ങൾ!`,
+        'ആദ്യം ശ്രദ്ധിക്കേണ്ട പ്രധാന പോയിന്റ് ഇതാണ്',
+        'ഇത് കൃത്യമായി ഉപയോഗിച്ചാൽ മികച്ച ഫലം ലഭിക്കും',
+        'കൂടുതൽ വീഡിയോകൾക്കായി ഫോളോ & ഷെയർ ചെയ്യൂ!',
+      ];
+    } else if (language === 'bilingual') {
+      lines = [
+        `${shortTopic}\nഇന്ന് നമുക്ക് ഇത് നോക്കാം!`,
+        'Step 1: Keep the hook crisp\nതുടക്കം തന്നെ ആകർഷകമാക്കുക',
+        'Step 2: Focus on the key detail\nപ്രധാന കാര്യം വ്യക്തമായി കാണിക്കുക',
+        'Save & share this video!\nഇഷ്ടമായെങ്കിൽ ഷെയർ ചെയ്യൂ!',
+      ];
+    } else {
+      lines = [
+        `${shortTopic} — Watch till the end!`,
+        'First, focus on the core idea right away',
+        'Next, keep every cut fast and engaging',
+        'Save and share if this helped you!',
+      ];
+    }
+  }
+
+  const slotDuration = Number(
+    Math.min(4.8, Math.max(1.8, (safeDuration * 0.85) / lines.length)).toFixed(2)
+  );
+  const gap = 0.25;
+  let cursor = 0.4;
+
+  const captions = lines.map((text) => {
+    const item = {
+      text,
+      startTime: Number(cursor.toFixed(2)),
+      duration: slotDuration,
+    };
+    cursor += slotDuration + gap;
+    return item;
+  });
+
+  const narrationScript = lines
+    .map((line) => line.replace(/\n+/g, '. '))
+    .join('. ');
+
+  return { narrationScript, captions };
+}
+
+export function stopSpeechPreview(): void {
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    window.speechSynthesis.cancel();
+  }
+}
+
+export function speakScriptPreview(
+  script: string,
+  voicePersona: 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr',
+  onEnd?: () => void
+): boolean {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    return false;
+  }
+
+  window.speechSynthesis.cancel();
+  const utterance = new SpeechSynthesisUtterance(script.trim().slice(0, 1500));
+  const hasMalayalam = /[\u0D00-\u0D7F]/.test(script);
+  utterance.lang = hasMalayalam ? 'ml-IN' : 'en-US';
+
+  const presetMap: Record<typeof voicePersona, { pitch: number; rate: number }> = {
+    Kore: { pitch: 1.0, rate: 1.0 },
+    Puck: { pitch: 1.14, rate: 1.08 },
+    Charon: { pitch: 0.8, rate: 0.94 },
+    Fenrir: { pitch: 0.88, rate: 1.04 },
+    Zephyr: { pitch: 1.1, rate: 1.02 },
+  };
+  const preset = presetMap[voicePersona];
+  utterance.pitch = preset.pitch;
+  utterance.rate = preset.rate;
+
+  const voices = window.speechSynthesis.getVoices();
+  const preferredVoice = voices.find((v) =>
+    hasMalayalam ? v.lang.toLowerCase().startsWith('ml') : v.lang.toLowerCase().startsWith('en')
+  );
+  if (preferredVoice) {
+    utterance.voice = preferredVoice;
+  }
+
+  if (onEnd) {
+    utterance.onend = onEnd;
+    utterance.onerror = onEnd;
+  }
+
+  window.speechSynthesis.speak(utterance);
+  return true;
+}
+
+export async function convertRecordedBlobToWavFile(
+  rawBlob: Blob,
+  filename = `Voiceover_${Date.now().toString().slice(-4)}.wav`
+): Promise<File> {
+  try {
+    const arrayBuffer = await rawBlob.arrayBuffer();
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const ctx = new AudioCtx();
+    const decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
+    await ctx.close();
+    const wavBytes = audioBufferToWavBytes(decoded);
+    const wavBlob = new Blob([wavBytes.buffer as ArrayBuffer], { type: 'audio/wav' });
+    return new File([wavBlob], filename, { type: 'audio/wav' });
+  } catch {
+    const ext = rawBlob.type.includes('mp4') ? 'm4a' : 'webm';
+    return new File([rawBlob], filename.replace(/\.wav$/, `.${ext}`), {
+      type: rawBlob.type || 'audio/webm',
+    });
+  }
+}
+

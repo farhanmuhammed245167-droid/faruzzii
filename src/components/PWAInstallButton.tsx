@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { Download, ExternalLink, FolderArchive, MonitorSmartphone, Share, Smartphone, WifiOff, X } from 'lucide-react';
+import { Download, ExternalLink, FolderArchive, Loader2, MonitorSmartphone, Share, Smartphone, WifiOff, X } from 'lucide-react';
 import { useOnlineStatus, usePWAInstall } from '../hooks/usePWAInstall';
+import { downloadArchiveFile } from '../utils/downloadHelper';
 
 interface PWAInstallButtonProps {
   compact?: boolean;
@@ -13,6 +14,8 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
 }) => {
   const { isInstallable, isInstalled, isIOS, isInIframe, install } = usePWAInstall();
   const [showGuide, setShowGuide] = useState(false);
+  const [downloadingZip, setDownloadingZip] = useState(false);
+  const [zipError, setZipError] = useState<string | null>(null);
 
   if (isInstalled) {
     return null;
@@ -127,23 +130,43 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
               </div>
             )}
 
-            <div className="pt-1 border-t border-[#202434] flex items-center justify-between gap-3">
-              <a
-                href="/api/download-project"
-                download="cine-flow-app.zip"
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-violet-300 hover:text-violet-200 transition-colors"
-              >
-                <FolderArchive className="w-3.5 h-3.5" />
-                <span>Download Project Source (.zip)</span>
-              </a>
-              <button
-                type="button"
-                onClick={() => setShowGuide(false)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#1A1E2D] hover:bg-[#23283B] px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors cursor-pointer"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>Close</span>
-              </button>
+            <div className="pt-1 border-t border-[#202434] space-y-2">
+              {zipError && (
+                <p className="text-xs text-rose-300">{zipError}</p>
+              )}
+              <div className="flex items-center justify-between gap-3">
+                <button
+                  type="button"
+                  disabled={downloadingZip}
+                  onClick={async () => {
+                    setDownloadingZip(true);
+                    setZipError(null);
+                    try {
+                      await downloadArchiveFile('/api/download-website', 'cine-flow-website.zip');
+                    } catch (err) {
+                      setZipError(err instanceof Error ? err.message : 'Download failed');
+                    } finally {
+                      setDownloadingZip(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-violet-300 hover:text-violet-200 disabled:opacity-60 transition-colors cursor-pointer"
+                >
+                  {downloadingZip ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <FolderArchive className="w-3.5 h-3.5" />
+                  )}
+                  <span>{downloadingZip ? 'Preparing ZIP...' : 'Download Website (.zip)'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowGuide(false)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#1A1E2D] hover:bg-[#23283B] px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Close</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>

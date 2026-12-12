@@ -80,16 +80,44 @@ function collectProjectFiles(rootDir: string, relBase = ''): Array<{ relPath: st
   return results;
 }
 
-export function buildProjectZipBuffer(rootDir: string): Buffer {
-  const files = collectProjectFiles(rootDir);
+function collectDirectoryEntries(
+  baseDir: string,
+  relBase = '',
+  skipRelPrefixes: string[] = []
+): Array<{ name: string; data: Buffer; mtime: Date }> {
+  const dirPath = relBase ? path.join(baseDir, relBase) : baseDir;
+  const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  const results: Array<{ name: string; data: Buffer; mtime: Date }> = [];
+
+  for (const entry of entries) {
+    const relPath = relBase ? `${relBase}/${entry.name}` : entry.name;
+    if (skipRelPrefixes.some((p) => relPath === p || relPath.startsWith(`${p}/`))) {
+      continue;
+    }
+    if (entry.isDirectory()) {
+      results.push(...collectDirectoryEntries(baseDir, relPath, skipRelPrefixes));
+    } else if (entry.isFile()) {
+      const fullPath = path.join(baseDir, relPath);
+      results.push({
+        name: relPath,
+        data: fs.readFileSync(fullPath),
+        mtime: fs.statSync(fullPath).mtime,
+      });
+    }
+  }
+  return results;
+}
+
+function buildZipFromEntries(
+  entries: Array<{ name: string; data: Buffer; mtime: Date }>
+): Buffer {
   const localParts: Buffer[] = [];
   const centralParts: Buffer[] = [];
   let offset = 0;
 
-  for (const file of files) {
-    const raw = fs.readFileSync(file.fullPath);
-    const stat = fs.statSync(file.fullPath);
-    const { time, date } = toDosTimeDate(stat.mtime);
+  for (const entry of entries) {
+    const raw = entry.data;
+    const { time, date } = toDosTimeDate(entry.mtime);
     const checksum = crc32(raw);
 
     const compressed = zlib.deflateRawSync(raw, { level: 6 });
@@ -97,7 +125,7 @@ export function buildProjectZipBuffer(rootDir: string): Buffer {
     const payload = useDeflate ? compressed : raw;
     const method = useDeflate ? 8 : 0;
 
-    const nameBuf = Buffer.from(`cine-flow-app/${file.relPath}`, 'utf8');
+    const nameBuf = Buffer.from(entry.name, 'utf8');
 
     const localHeader = Buffer.alloc(30);
     localHeader.writeUInt32LE(0x04034b50, 0);
@@ -142,13 +170,87 @@ export function buildProjectZipBuffer(rootDir: string): Buffer {
   endRecord.writeUInt32LE(0x06054b50, 0);
   endRecord.writeUInt16LE(0, 4);
   endRecord.writeUInt16LE(0, 6);
-  endRecord.writeUInt16LE(files.length, 8);
-  endRecord.writeUInt16LE(files.length, 10);
+  endRecord.writeUInt16LE(entries.length, 8);
+  endRecord.writeUInt16LE(entries.length, 10);
   endRecord.writeUInt32LE(centralDir.length, 12);
   endRecord.writeUInt32LE(offset, 16);
   endRecord.writeUInt16LE(0, 20);
 
   return Buffer.concat([...localParts, centralDir, endRecord]);
+}
+
+let cachedProjectZip: { mtimeMs: number; buffer: Buffer } | null = null;
+let cachedWebsiteZip: { mtimeMs: number; buffer: Buffer } | null = null;
+
+export function buildProjectZipBuffer(rootDir: string): Buffer {
+  const pkgMtime = fs.existsSync(path.join(rootDir, 'package.json'))
+    ? fs.statSync(path.join(rootDir, 'package.json')).mtimeMs
+    : 0;
+  if (cachedProjectZip && cachedProjectZip.mtimeMs === pkgMtime) {
+    return cachedProjectZip.buffer;
+  }
+  const files = collectProjectFiles(rootDir);
+  const entries = files.map((file) => ({
+    name: `cine-flow-app/${file.relPath}`,
+    data: fs.readFileSync(file.fullPath),
+    mtime: fs.statSync(file.fullPath).mtime,
+  }));
+  const buffer = buildZipFromEntries(entries);
+  cachedProjectZip = { mtimeMs: pkgMtime, buffer };
+  return buffer;
+}
+
+let pendingWebsiteBuild: Promise<void> | null = null;
+
+async function ensureDistBuilt(rootDir: string): Promise<string> {
+  const distDir = path.join(rootDir, 'dist');
+  const distIndex = path.join(distDir, 'index.html');
+  if (fs.existsSync(distIndex)) {
+    return distDir;
+  }
+  if (!pendingWebsiteBuild) {
+    pendingWebsiteBuild = (async () => {
+      const { build } = await import('vite');
+      await build({ root: rootDir, logLevel: 'silent' });
+    })().finally(() => {
+      pendingWebsiteBuild = null;
+    });
+  }
+  await pendingWebsiteBuild;
+  return distDir;
+}
+
+export async function buildStaticWebsiteZipBuffer(rootDir: string): Promise<Buffer> {
+  const distDir = await ensureDistBuilt(rootDir);
+  const distIndex = path.join(distDir, 'index.html');
+  const indexMtime = fs.existsSync(distIndex) ? fs.statSync(distIndex).mtimeMs : 0;
+  if (cachedWebsiteZip && cachedWebsiteZip.mtimeMs === indexMtime) {
+    return cachedWebsiteZip.buffer;
+  }
+
+  const entries = collectDirectoryEntries(distDir, '', ['assets/aistudio']);
+  const now = new Date();
+  const has404 = entries.some((e) => e.name === '404.html');
+  const indexEntry = entries.find((e) => e.name === 'index.html');
+  if (!has404 && indexEntry) {
+    entries.push({ name: '404.html', data: indexEntry.data, mtime: now });
+  }
+  entries.push({
+    name: '_redirects',
+    data: Buffer.from('/* /index.html 200\n', 'utf8'),
+    mtime: now,
+  });
+  entries.push({
+    name: 'vercel.json',
+    data: Buffer.from(
+      JSON.stringify({ rewrites: [{ source: '/(.*)', destination: '/index.html' }] }, null, 2),
+      'utf8'
+    ),
+    mtime: now,
+  });
+  const buffer = buildZipFromEntries(entries);
+  cachedWebsiteZip = { mtimeMs: indexMtime, buffer };
+  return buffer;
 }
 
 function getAi(): GoogleGenAI {
@@ -205,9 +307,26 @@ async function startServer() {
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader('Content-Disposition', 'attachment; filename="cine-flow-app.zip"');
       res.setHeader('Content-Length', String(zipBuffer.length));
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
       res.status(200).send(zipBuffer);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to build project ZIP archive.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/download-website', async (_req, res) => {
+    try {
+      const zipBuffer = await buildStaticWebsiteZipBuffer(__dirname);
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', 'attachment; filename="cine-flow-website.zip"');
+      res.setHeader('Content-Length', String(zipBuffer.length));
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.status(200).send(zipBuffer);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to build static website ZIP archive.';
       res.status(500).json({ error: msg });
     }
   });
